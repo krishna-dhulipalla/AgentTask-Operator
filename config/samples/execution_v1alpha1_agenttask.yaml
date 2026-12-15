@@ -6,4 +6,12 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: agenttask-sample
 spec:
-  # TODO(user): Add fields here
+  backend: pod
+  runtimeProfile: python3.11
+  timeoutSeconds: 60
+  ttlSecondsAfterFinished: 600
+  code:
+    source: |
+      import json
+      with open("/workspace/artifacts/result.json", "w") as result:
+          json.dump({"message": "hello"}, result)
