@@ -147,6 +147,12 @@ spec:
                 description: TimeoutSeconds defines the maximum execution time.
                 format: int32
                 type: integer
+              ttlSecondsAfterFinished:
+                description: |-
+                  TTLSecondsAfterFinished limits the lifetime of a Task that has finished execution (either Succeeded, Failed, Canceled, or Timeout).
+                  If this field is set, the Task will be automatically deleted this many seconds after it finishes.
+                format: int32
+                type: integer
             required:
             - code
             - runtimeProfile
