@@ -308,10 +308,12 @@ var _ = Describe("Manager", Ordered, func() {
 			const resource = "agenttask/agenttask-sample"
 			_, err := utils.Run(exec.Command("kubectl", "create", "-n", namespace, "-f", sample))
 			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(func() {
-				_, err := utils.Run(exec.Command("kubectl", "delete", "-n", namespace, resource, "--timeout=60s"))
+			// Run before the ordered suite removes the controller and CRD in AfterAll.
+			defer func() {
+				_, err := utils.Run(exec.Command("kubectl", "delete", "-n", namespace, resource,
+					"--ignore-not-found", "--timeout=60s"))
 				Expect(err).NotTo(HaveOccurred())
-			})
+			}()
 
 			Eventually(func(g Gomega) {
 				output, err := utils.Run(exec.Command("kubectl", "get", resource, "-n", namespace,
@@ -322,6 +324,14 @@ var _ = Describe("Manager", Ordered, func() {
 			}).Should(Succeed())
 			_, err = utils.Run(exec.Command("kubectl", "wait", "-n", namespace, "--for=delete",
 				"pod/agenttask-sample-pod", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("expiring the completed task through its TTL")
+			_, err = utils.Run(exec.Command("kubectl", "patch", "-n", namespace, resource,
+				"--type=merge", "-p", `{"spec":{"ttlSecondsAfterFinished":0}}`))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "-n", namespace, "--for=delete",
+				resource, "--timeout=60s"))
 			Expect(err).NotTo(HaveOccurred())
 		})
 	})
