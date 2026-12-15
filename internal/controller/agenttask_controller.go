@@ -24,8 +24,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -67,14 +69,15 @@ func init() {
 // AgentTaskReconciler reconciles a AgentTask object
 type AgentTaskReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme    *runtime.Scheme
+	APIReader client.Reader
 }
 
 const (
-	backendAuto       = "auto"
-	backendPod        = "pod"
-	backendSandbox    = "sandbox"
-	containerTaskName = "task"
+	agentTaskFinalizer = "execution.agenttask.io/finalizer"
+	backendPod         = "pod"
+	backendSandbox     = "sandbox"
+	containerTaskName  = "task"
 )
 
 // +kubebuilder:rbac:groups=execution.agenttask.io,resources=agenttasks,verbs=get;list;watch;create;update;patch;delete
@@ -86,154 +89,124 @@ const (
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the AgentTask object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.23.0/pkg/reconcile
+// Reconcile drives a task once and schedules the next time-based transition.
 func (r *AgentTaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
-
-	// Fetch the AgentTask instance
-	agentTask := &executionv1alpha1.AgentTask{}
-	if err := r.Get(ctx, req.NamespacedName, agentTask); err != nil {
+	task := &executionv1alpha1.AgentTask{}
+	if err := r.Get(ctx, req.NamespacedName, task); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Define Finalizer
-	agentTaskFinalizer := "execution.agenttask.io/finalizer"
-
-	// Check if the object is being deleted
-	if agentTask.DeletionTimestamp.IsZero() {
-		// Not being deleted, add finalizer if missing
-		if !controllerutil.ContainsFinalizer(agentTask, agentTaskFinalizer) {
-			controllerutil.AddFinalizer(agentTask, agentTaskFinalizer)
-			if err := r.Update(ctx, agentTask); err != nil {
-				return ctrl.Result{}, err
-			}
+	if !task.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(task, agentTaskFinalizer) {
 			return ctrl.Result{}, nil
 		}
-	} else {
-		// Being deleted
-		if controllerutil.ContainsFinalizer(agentTask, agentTaskFinalizer) {
-			// Run finalization logic
-			if err := r.finalizeAgentTask(ctx, agentTask); err != nil {
-				return ctrl.Result{}, err
-			}
-
-			// Remove finalizer
-			controllerutil.RemoveFinalizer(agentTask, agentTaskFinalizer)
-			if err := r.Update(ctx, agentTask); err != nil {
-				return ctrl.Result{}, err
-			}
+		if err := r.cleanupExecution(ctx, task); err != nil {
+			return ctrl.Result{}, err
 		}
-		// Stop reconciliation
-		return ctrl.Result{}, nil
+		controllerutil.RemoveFinalizer(task, agentTaskFinalizer)
+		return ctrl.Result{}, r.Update(ctx, task)
 	}
-
-	// Initialize Phase if empty
-	if agentTask.Status.Phase == "" {
-		agentTask.Status.Phase = executionv1alpha1.AgentTaskPhasePending
+	if controllerutil.AddFinalizer(task, agentTaskFinalizer) {
+		return ctrl.Result{}, r.Update(ctx, task)
+	}
+	if task.Status.Phase == "" {
+		task.Status.Phase = executionv1alpha1.AgentTaskPhasePending
 		now := metav1.Now()
-		agentTask.Status.StartTime = &now
-		if err := r.Status().Update(ctx, agentTask); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Return to trigger immediate re-reconcile
-		return ctrl.Result{Requeue: true}, nil
+		task.Status.StartTime = &now
+		return ctrl.Result{}, r.Status().Update(ctx, task)
 	}
 
-	// 0. Handle Cancellation
-	if agentTask.Spec.Canceled {
-		// If already terminal, ignore
-		if agentTask.Status.Phase == executionv1alpha1.AgentTaskPhaseSucceeded ||
-			agentTask.Status.Phase == executionv1alpha1.AgentTaskPhaseFailed ||
-			agentTask.Status.Phase == executionv1alpha1.AgentTaskPhaseCanceled {
-			return ctrl.Result{}, nil
-		}
-		// Otherwise, transition to Canceled and clean up
-		return r.reconcileCanceled(ctx, agentTask)
+	// A late timer or cancellation must never overwrite a recorded outcome.
+	if task.Status.Phase.IsTerminal() {
+		return r.reconcileFinished(ctx, task)
+	}
+	if err := r.reconcileActive(ctx, task); err != nil {
+		return ctrl.Result{}, err
+	}
+	if task.Status.Phase.IsTerminal() {
+		return r.reconcileFinished(ctx, task)
 	}
 
-	// 1. Check Timeout (US-2.5)
-	if timeout := r.checkTimeout(agentTask); timeout {
-		return r.reconcileTimeout(ctx, agentTask)
+	// Pod watches deliver progress, but a quiet worker generates no deadline event.
+	var delay time.Duration
+	if deadline := taskDeadline(task); !deadline.IsZero() {
+		delay = max(time.Millisecond, time.Until(deadline))
 	}
+	// The optional Sandbox CRD may be installed after manager startup.
+	const sandboxPoll = 5 * time.Second
+	if task.Status.PodRef.Kind == sandbox.SandboxGVK.Kind && (delay == 0 || delay > sandboxPoll) {
+		delay = sandboxPoll
+	}
+	return ctrl.Result{RequeueAfter: delay}, nil
+}
 
-	// State Machine
-	switch agentTask.Status.Phase {
-	case executionv1alpha1.AgentTaskPhasePending:
-		if err := r.reconcilePending(ctx, agentTask); err != nil {
-			return ctrl.Result{}, err
-		}
-		// Requeue to proceed to next state immediately
-		return ctrl.Result{Requeue: true}, nil
-	case executionv1alpha1.AgentTaskPhaseScheduled:
-		if err := r.reconcileScheduled(ctx, agentTask); err != nil {
-			return ctrl.Result{}, err
-		}
-	case executionv1alpha1.AgentTaskPhaseRunning:
-		if err := r.reconcileRunning(ctx, agentTask); err != nil {
-			return ctrl.Result{}, err
-		}
-	case executionv1alpha1.AgentTaskPhaseSucceeded, executionv1alpha1.AgentTaskPhaseFailed, executionv1alpha1.AgentTaskPhaseCanceled, executionv1alpha1.AgentTaskPhaseTimeout:
-		// Terminal states
-		// Check for TTL Cleanup (US-8.1)
-		if agentTask.Spec.TTLSecondsAfterFinished != nil {
-			ttl := time.Duration(*agentTask.Spec.TTLSecondsAfterFinished) * time.Second
-			if agentTask.Status.CompletionTime != nil {
-				expirationTime := agentTask.Status.CompletionTime.Add(ttl)
-				if time.Now().After(expirationTime) {
-					// Expired, delete it
-					logf.FromContext(ctx).Info("Task expired based on TTLSecondsAfterFinished, deleting", "name", agentTask.Name)
-					if err := r.Delete(ctx, agentTask); err != nil {
-						return ctrl.Result{}, client.IgnoreNotFound(err)
-					}
-					return ctrl.Result{}, nil
-				}
-				// Not yet expired, requeue at expiration time
-				requeueAfter := time.Until(expirationTime)
-				return ctrl.Result{RequeueAfter: requeueAfter}, nil
-			}
-		}
+func taskDeadline(task *executionv1alpha1.AgentTask) time.Time {
+	if task.Spec.TimeoutSeconds <= 0 || task.Status.StartTime == nil {
+		return time.Time{}
+	}
+	return task.Status.StartTime.Add(time.Duration(task.Spec.TimeoutSeconds) * time.Second)
+}
+
+func (r *AgentTaskReconciler) reconcileActive(ctx context.Context, task *executionv1alpha1.AgentTask) error {
+	if task.Spec.Canceled {
+		return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseCanceled,
+			string(executionv1alpha1.AgentTaskReasonCanceled), "Task was canceled by user request")
+	}
+	if deadline := taskDeadline(task); !deadline.IsZero() && !time.Now().Before(deadline) {
+		return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseTimeout,
+			string(executionv1alpha1.AgentTaskReasonTimeout), "Task execution exceeded the timeout limit.")
+	}
+	if task.Status.Phase == executionv1alpha1.AgentTaskPhasePending {
+		return r.reconcilePending(ctx, task)
+	}
+	if task.Status.PodRef.Kind == sandbox.SandboxGVK.Kind {
+		return r.reconcileSandbox(ctx, task)
+	}
+	return r.reconcilePod(ctx, task)
+}
+
+func (r *AgentTaskReconciler) reconcileFinished(ctx context.Context, task *executionv1alpha1.AgentTask) (ctrl.Result, error) {
+	// Retry cleanup independently of the status write, even when no TTL was set.
+	if err := r.cleanupExecution(ctx, task); err != nil {
+		return ctrl.Result{}, err
+	}
+	if task.Spec.TTLSecondsAfterFinished == nil || task.Status.CompletionTime == nil {
 		return ctrl.Result{}, nil
 	}
-
-	return ctrl.Result{}, nil
+	ttl := time.Duration(*task.Spec.TTLSecondsAfterFinished) * time.Second
+	if delay := time.Until(task.Status.CompletionTime.Add(ttl)); delay > 0 {
+		return ctrl.Result{RequeueAfter: delay}, nil
+	}
+	return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, task, client.Preconditions{UID: &task.UID}))
 }
 
 func (r *AgentTaskReconciler) reconcilePending(ctx context.Context, task *executionv1alpha1.AgentTask) error {
 	log := logf.FromContext(ctx)
 	log.Info("Reconciling Pending AgentTask", "name", task.Name)
 
-	// 1. Ensure Code ConfigMap
+	if err := task.Spec.ValidateExecution(); err != nil {
+		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonValidationFailed), err.Error())
+	}
+	backend, err := r.selectBackend(ctx, task)
+	if err != nil {
+		if !errors.IsBadRequest(err) {
+			return err
+		}
+		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonBackendSelectionFailed), err.Error())
+	}
+	image, err := r.resolveRuntimeProfile(ctx, task.Spec.RuntimeProfile, backend, task.Namespace)
+	if err != nil {
+		if !errors.IsBadRequest(err) {
+			return err
+		}
+		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonProfileResolutionFailed), err.Error())
+	}
 	cmName, err := r.ensureCodeConfigMap(ctx, task)
 	if err != nil {
 		return err
 	}
-
-	// 2. Ensure NetworkPolicy (US-2.3)
 	if err := r.ensureNetworkPolicy(ctx, task); err != nil {
 		return err
-	}
-
-	// 3. Select Backend (US-3.1)
-	backend, err := r.selectBackend(ctx, task)
-	if err != nil {
-		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonBackendSelectionFailed), err.Error())
-	}
-
-	// Resolve Image (US-3.3)
-	// We need to resolve the image differently for Pod vs Sandbox?
-	// Actually, let's assume the ConfigMap has keys like "python3.11" (Pod) and "python3.11-sandbox" (Sandbox) OR
-	// we just use a single resolve function that returns the right image based on backend.
-	image, err := r.resolveRuntimeProfile(ctx, task.Spec.RuntimeProfile, backend, task.Namespace)
-	if err != nil {
-		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonProfileResolutionFailed), err.Error())
 	}
 
 	// 4. Dispatch
@@ -258,32 +231,19 @@ func (r *AgentTaskReconciler) reconcilePending(ctx context.Context, task *execut
 }
 
 func (r *AgentTaskReconciler) selectBackend(ctx context.Context, task *executionv1alpha1.AgentTask) (string, error) {
-	requested := task.Spec.Backend
-	if requested == "" {
-		requested = backendAuto
-	}
-
-	log := logf.FromContext(ctx)
-	sandboxAvailable, err := r.checkSandboxAvailability(ctx)
-	if err != nil {
-		log.Error(err, "Failed to check sandbox availability")
-		sandboxAvailable = false
-	}
-
-	if requested == backendSandbox {
-		if !sandboxAvailable {
-			return "", errors.NewBadRequest("sandbox backend requested but not available")
-		}
-		return backendSandbox, nil
-	}
-
-	if requested == backendAuto {
-		if sandboxAvailable {
-			return backendSandbox, nil
-		}
+	if task.Spec.Backend == backendPod {
 		return backendPod, nil
 	}
-
+	available, err := r.checkSandboxAvailability(ctx)
+	if err != nil {
+		return "", err
+	}
+	if available {
+		return backendSandbox, nil
+	}
+	if task.Spec.Backend == backendSandbox {
+		return "", errors.NewBadRequest("sandbox backend requested but not available")
+	}
 	return backendPod, nil
 }
 
@@ -309,7 +269,6 @@ func (r *AgentTaskReconciler) checkSandboxAvailability(ctx context.Context) (boo
 }
 
 func (r *AgentTaskReconciler) ensureCodeConfigMap(ctx context.Context, task *executionv1alpha1.AgentTask) (string, error) {
-	// If configMapRef is provided, verify it exists (optional but good practice)
 	if task.Spec.Code.ConfigMapRef != nil {
 		return task.Spec.Code.ConfigMapRef.Name, nil
 	}
@@ -329,7 +288,7 @@ func (r *AgentTaskReconciler) ensureCodeConfigMap(ctx context.Context, task *exe
 					},
 				},
 				Data: map[string]string{
-					"entrypoint.py": task.Spec.Code.Source, // Assuming Python for now per simple contract
+					"entrypoint.py": task.Spec.Code.Source,
 				},
 			}
 			if err := r.Create(ctx, cm); err != nil {
@@ -337,6 +296,9 @@ func (r *AgentTaskReconciler) ensureCodeConfigMap(ctx context.Context, task *exe
 			}
 		} else if err != nil {
 			return "", err
+		}
+		if !metav1.IsControlledBy(cm, task) {
+			return "", fmt.Errorf("code ConfigMap %s belongs to another owner", cmName)
 		}
 		return cmName, nil
 	}
@@ -376,6 +338,9 @@ func (r *AgentTaskReconciler) ensureNetworkPolicy(ctx context.Context, task *exe
 	} else if err != nil {
 		return err
 	}
+	if !metav1.IsControlledBy(np, task) {
+		return fmt.Errorf("network policy %s belongs to another owner", npName)
+	}
 	return nil
 }
 
@@ -387,8 +352,17 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 		// Prepare Security Contexts
 		runAsNonRoot := true
 		var runAsUser int64 = 1000
+		automountToken := false
 		allowPrivilegeEscalation := false
 		readOnlyRootFilesystem := true
+
+		code := &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: cmName},
+		}
+		if ref := task.Spec.Code.ConfigMapRef; ref != nil {
+			code.Items = []corev1.KeyToPath{{Key: ref.Key, Path: "entrypoint.py"}}
+			code.Optional = ref.Optional
+		}
 
 		labels := map[string]string{
 			"agenttask.io/task": task.Name,
@@ -407,7 +381,8 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 				},
 			},
 			Spec: corev1.PodSpec{
-				RestartPolicy: corev1.RestartPolicyNever,
+				RestartPolicy:                corev1.RestartPolicyNever,
+				AutomountServiceAccountToken: &automountToken,
 				SecurityContext: &corev1.PodSecurityContext{
 					RunAsNonRoot: &runAsNonRoot,
 					RunAsUser:    &runAsUser,
@@ -436,7 +411,8 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 						VolumeMounts: []corev1.VolumeMount{
 							{
 								Name:      "code",
-								MountPath: "/workspace",
+								MountPath: "/workspace/entrypoint.py",
+								SubPath:   "entrypoint.py",
 								ReadOnly:  true,
 							},
 							{
@@ -450,30 +426,12 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 						},
 						Resources: task.Spec.Resources,
 					},
-					// Sidecar Container (US-4.1)
-					{
-						Name:  "artifacts-collector",
-						Image: "alpine:latest",
-						Command: []string{
-							"/bin/sh", "-c",
-							"while true; do if [ -d /workspace/artifacts ]; then for f in /workspace/artifacts/*; do if [ -f \"$f\" ]; then echo \"Uploading artifact: $(basename $f)\"; fi; done; fi; sleep 5; done",
-						},
-						VolumeMounts: []corev1.VolumeMount{
-							{
-								Name:      "artifacts",
-								MountPath: "/workspace/artifacts",
-								ReadOnly:  true,
-							},
-						},
-					},
 				},
 				Volumes: []corev1.Volume{
 					{
 						Name: "code",
 						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{Name: cmName},
-							},
+							ConfigMap: code,
 						},
 					},
 					{
@@ -501,7 +459,11 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 		return err
 	}
 
+	if !metav1.IsControlledBy(pod, task) {
+		return fmt.Errorf("pod %s belongs to another owner", podName)
+	}
 	task.Status.PodRef = corev1.ObjectReference{
+		UID:       pod.UID,
 		Kind:      "Pod",
 		Name:      pod.Name,
 		Namespace: pod.Namespace,
@@ -510,294 +472,162 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 	return nil
 }
 
-func (r *AgentTaskReconciler) reconcileScheduled(ctx context.Context, task *executionv1alpha1.AgentTask) error {
-	log := logf.FromContext(ctx)
-
-	// Check if this is a Sandbox
-	if task.Status.PodRef.Kind == "Sandbox" {
-		// For MVP Mock, we assume if it exists, it's running.
-		// In reality, we'd fetch the Sandbox object and check its Status field.
-		task.Status.Phase = executionv1alpha1.AgentTaskPhaseRunning
-		return r.Status().Update(ctx, task)
+// Read workers directly to avoid confusing cache lag after creation with a missing worker.
+func (r *AgentTaskReconciler) workerReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
 	}
+	return r.Client
+}
 
-	// Fetch the Pod
-	pod := &corev1.Pod{}
-	err := r.Get(ctx, types.NamespacedName{Name: task.Status.PodRef.Name, Namespace: task.Status.PodRef.Namespace}, pod)
+func ownsWorker(task *executionv1alpha1.AgentTask, worker client.Object) bool {
+	uid := task.Status.PodRef.UID
+	return metav1.IsControlledBy(worker, task) && (uid == "" || uid == worker.GetUID())
+}
+
+func (r *AgentTaskReconciler) cleanupExecution(ctx context.Context, task *executionv1alpha1.AgentTask) error {
+	ref := task.Status.PodRef
+	if ref.Name == "" {
+		// Creation may have succeeded before the Scheduled status write failed.
+		if err := r.deleteWorker(ctx, task, task.Name+"-pod", &corev1.Pod{}); err != nil {
+			return err
+		}
+		if task.Spec.Backend == backendPod {
+			return nil
+		}
+		ref.Kind = sandbox.SandboxGVK.Kind
+		ref.Name = task.Name + "-sandbox"
+	}
+	if ref.Kind == sandbox.SandboxGVK.Kind {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(sandbox.SandboxGVK)
+		return r.deleteWorker(ctx, task, ref.Name, obj)
+	}
+	return r.deleteWorker(ctx, task, ref.Name, &corev1.Pod{})
+}
+
+func (r *AgentTaskReconciler) deleteWorker(ctx context.Context, task *executionv1alpha1.AgentTask, name string, obj client.Object) error {
+	key := client.ObjectKey{Namespace: task.Namespace, Name: name}
+	if err := r.workerReader().Get(ctx, key, obj); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil // Optional Sandbox CRD is absent.
+		}
+		return client.IgnoreNotFound(err)
+	}
+	if !ownsWorker(task, obj) || !obj.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+	uid := obj.GetUID()
+	return client.IgnoreNotFound(r.Delete(ctx, obj, client.Preconditions{UID: &uid}))
+}
+
+func (r *AgentTaskReconciler) reconcileSandbox(ctx context.Context, task *executionv1alpha1.AgentTask) error {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(sandbox.SandboxGVK)
+	key := client.ObjectKey{Namespace: task.Namespace, Name: task.Status.PodRef.Name}
+	err := r.workerReader().Get(ctx, key, obj)
+	if errors.IsNotFound(err) || meta.IsNoMatchError(err) || (err == nil && !ownsWorker(task, obj)) {
+		return r.updatePhaseFailure(ctx, task, "SandboxMissing", "The execution Sandbox is missing.")
+	}
 	if err != nil {
-		if errors.IsNotFound(err) {
-			// Pod is missing? Transition to Failed
-			// Pod is missing? Transition to Failed
-			log.Error(err, "Pod missing for Scheduled task", "pod", task.Status.PodRef.Name)
-			return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonPodMissing), "The execution pod was deleted unexpectedly.")
-		}
 		return err
 	}
-
-	// Check Pod Status
-	switch pod.Status.Phase {
-	case corev1.PodPending:
-		// Check for ImagePullBackOff
-		for _, status := range pod.Status.ContainerStatuses {
-			if status.State.Waiting != nil && (status.State.Waiting.Reason == "ImagePullBackOff" || status.State.Waiting.Reason == "ErrImagePull") {
-				return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonImagePullFailed), fmt.Sprintf("Failed to pull image %s: %s", status.Image, status.State.Waiting.Message))
-			}
-		}
-		// Still waiting
-		return nil
-	case corev1.PodRunning:
-		task.Status.Phase = executionv1alpha1.AgentTaskPhaseRunning
-		return r.Status().Update(ctx, task)
-	case corev1.PodSucceeded:
-		return r.handlePodSuccess(ctx, task, pod)
-	case corev1.PodFailed:
-		return r.handlePodFailure(ctx, task, pod)
-	}
-
-	return nil
-}
-
-func (r *AgentTaskReconciler) reconcileRunning(ctx context.Context, task *executionv1alpha1.AgentTask) error {
-	// Check if this is a Sandbox
-	if task.Status.PodRef.Kind == "Sandbox" {
-		// For MVP Mock, just stay running.
-		return nil
-	}
-
-	// Fetch the Pod
-	pod := &corev1.Pod{}
-	err := r.Get(ctx, types.NamespacedName{Name: task.Status.PodRef.Name, Namespace: task.Status.PodRef.Namespace}, pod)
+	phase, _, err := unstructured.NestedString(obj.Object, "status", "phase")
 	if err != nil {
-		if errors.IsNotFound(err) {
-			return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonPodMissing), "The execution pod was deleted while running.")
-		}
+		return err
+	}
+	switch executionv1alpha1.AgentTaskPhase(phase) {
+	case executionv1alpha1.AgentTaskPhaseRunning:
+		return r.markRunning(ctx, task)
+	case executionv1alpha1.AgentTaskPhaseSucceeded:
+		return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseSucceeded, "", "")
+	case executionv1alpha1.AgentTaskPhaseFailed:
+		return r.updatePhaseFailure(ctx, task, "SandboxFailed", "The execution Sandbox failed.")
+	}
+	return nil
+}
+
+func (r *AgentTaskReconciler) markRunning(ctx context.Context, task *executionv1alpha1.AgentTask) error {
+	if task.Status.Phase == executionv1alpha1.AgentTaskPhaseRunning {
+		return nil
+	}
+	task.Status.Phase = executionv1alpha1.AgentTaskPhaseRunning
+	return r.Status().Update(ctx, task)
+}
+
+func (r *AgentTaskReconciler) reconcilePod(ctx context.Context, task *executionv1alpha1.AgentTask) error {
+	pod := &corev1.Pod{}
+	key := client.ObjectKey{Namespace: task.Namespace, Name: task.Status.PodRef.Name}
+	err := r.workerReader().Get(ctx, key, pod)
+	if errors.IsNotFound(err) || (err == nil && !ownsWorker(task, pod)) {
+		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonPodMissing), "The execution Pod is missing.")
+	}
+	if err != nil {
 		return err
 	}
 
+	// Older Pods may keep running a sidecar after the task container has exited.
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != containerTaskName {
+			continue
+		}
+		if wait := status.State.Waiting; wait != nil && (wait.Reason == "ImagePullBackOff" || wait.Reason == "ErrImagePull") {
+			return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonImagePullFailed),
+				fmt.Sprintf("Failed to pull image %s: %s", status.Image, wait.Message))
+		}
+		if term := status.State.Terminated; term != nil {
+			task.Status.ExitCode = term.ExitCode
+			if term.ExitCode != 0 || pod.Status.Phase == corev1.PodFailed {
+				message := term.Message
+				if message == "" {
+					message = fmt.Sprintf("Task exited with code %d (%s)", term.ExitCode, term.Reason)
+				}
+				return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonPodFailed), message)
+			}
+			if term.Message != "" {
+				task.Status.Result = &executionv1alpha1.ExecutionResult{JSON: term.Message}
+			}
+			return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseSucceeded, "", "")
+		}
+	}
 	switch pod.Status.Phase {
 	case corev1.PodRunning:
-		// Check if the MAIN container ("task") has terminated.
-		// This handles the "Sidecar Problem" where the Pod stays Running because the sidecar is still up.
-		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == containerTaskName && cs.State.Terminated != nil {
-				if cs.State.Terminated.ExitCode == 0 {
-					return r.handlePodSuccess(ctx, task, pod)
-				} else {
-					return r.handlePodFailure(ctx, task, pod)
-				}
-			}
-		}
-
-		// Still running, check timeout logic here later (US-2.5)
-		return nil
+		return r.markRunning(ctx, task)
 	case corev1.PodSucceeded:
-		return r.handlePodSuccess(ctx, task, pod)
+		return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseSucceeded, "", "")
 	case corev1.PodFailed:
-		return r.handlePodFailure(ctx, task, pod)
+		return r.updatePhaseFailure(ctx, task, string(executionv1alpha1.AgentTaskReasonPodFailed), "The execution Pod failed.")
 	}
-	return nil
-}
-
-func (r *AgentTaskReconciler) handlePodFailure(ctx context.Context, task *executionv1alpha1.AgentTask, pod *corev1.Pod) error {
-	task.Status.Phase = executionv1alpha1.AgentTaskPhaseFailed
-	now := metav1.Now()
-	task.Status.CompletionTime = &now
-
-	// Extract failure reason
-	// Extract failure reason
-	task.Status.Reason = string(executionv1alpha1.AgentTaskReasonPodFailed)
-	task.Status.Message = "The execution pod failed."
-
-	// Metrics
-	tasksTotal.WithLabelValues("Failed", "PodFailed").Inc()
-	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Failed").Observe(duration)
-	}
-
-	// Try to get exit code and container statuses
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.State.Waiting != nil && (status.State.Waiting.Reason == "ImagePullBackOff" || status.State.Waiting.Reason == "ErrImagePull") {
-			task.Status.Reason = string(executionv1alpha1.AgentTaskReasonImagePullFailed)
-			task.Status.Message = fmt.Sprintf("Failed to pull image %s: %s", status.Image, status.State.Waiting.Message)
-		}
-		if status.Name == containerTaskName && status.State.Terminated != nil {
-			task.Status.ExitCode = status.State.Terminated.ExitCode
-			if status.State.Terminated.Message != "" {
-				task.Status.Message = status.State.Terminated.Message
-			}
-			task.Status.Reason = status.State.Terminated.Reason
-			break
-		}
-	}
-
-	if err := r.Status().Update(ctx, task); err != nil {
-		return err
-	}
-
-	if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
-		return err
-	}
-
-	// Metrics
-	tasksTotal.WithLabelValues("Failed", task.Status.Reason).Inc()
-	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Failed").Observe(duration)
-	}
-
-	return nil
-}
-
-func (r *AgentTaskReconciler) handlePodSuccess(ctx context.Context, task *executionv1alpha1.AgentTask, pod *corev1.Pod) error {
-	task.Status.Phase = executionv1alpha1.AgentTaskPhaseSucceeded
-	now := metav1.Now()
-	task.Status.CompletionTime = &now
-
-	// Extract result from termination message
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == containerTaskName && status.State.Terminated != nil {
-			if msg := status.State.Terminated.Message; msg != "" {
-				task.Status.Result = &executionv1alpha1.ExecutionResult{
-					JSON: msg,
-				}
-			}
-			task.Status.ExitCode = status.State.Terminated.ExitCode
-			break
-		}
-	}
-
-	if err := r.Status().Update(ctx, task); err != nil {
-		return err
-	}
-
-	if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
-		return err
-	}
-
-	// Metrics
-	tasksTotal.WithLabelValues("Succeeded", "PodSucceeded").Inc()
-	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Succeeded").Observe(duration)
-	}
-
 	return nil
 }
 
 func (r *AgentTaskReconciler) updatePhaseFailure(ctx context.Context, task *executionv1alpha1.AgentTask, reason, message string) error {
-	task.Status.Phase = executionv1alpha1.AgentTaskPhaseFailed
+	return r.finish(ctx, task, executionv1alpha1.AgentTaskPhaseFailed, reason, message)
+}
+
+func (r *AgentTaskReconciler) finish(ctx context.Context, task *executionv1alpha1.AgentTask, phase executionv1alpha1.AgentTaskPhase, reason, message string) error {
+	now := metav1.Now()
+	task.Status.Phase = phase
+	task.Status.CompletionTime = &now
 	task.Status.Reason = reason
 	task.Status.Message = message
-	now := metav1.Now()
-	task.Status.CompletionTime = &now
-
-	// Metrics
-	tasksTotal.WithLabelValues("Failed", reason).Inc()
-	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Failed").Observe(duration)
-	}
-
-	return r.Status().Update(ctx, task)
-}
-
-func (r *AgentTaskReconciler) reconcileCanceled(ctx context.Context, task *executionv1alpha1.AgentTask) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	log.Info("Canceling AgentTask", "name", task.Name)
-
-	// Attempt to delete the Pod if it exists
-	if task.Status.PodRef.Name != "" {
-		pod := &corev1.Pod{}
-		err := r.Get(ctx, types.NamespacedName{Name: task.Status.PodRef.Name, Namespace: task.Status.PodRef.Namespace}, pod)
-		if err == nil {
-			// Pod exists, delete it
-			if err := r.Delete(ctx, pod); err != nil {
-				if !errors.IsNotFound(err) {
-					log.Error(err, "Failed to delete pod for canceled task")
-					return ctrl.Result{}, err
-				}
-			}
-		} else if !errors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Update Status
-	task.Status.Phase = executionv1alpha1.AgentTaskPhaseCanceled
-	now := metav1.Now()
-	task.Status.CompletionTime = &now
-	task.Status.Message = "Task was canceled by user request"
-	task.Status.Message = "Task was canceled by user request"
-	task.Status.Reason = string(executionv1alpha1.AgentTaskReasonCanceled)
-
-	// Metrics
-	tasksTotal.WithLabelValues("Canceled", string(executionv1alpha1.AgentTaskReasonCanceled)).Inc()
-	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Canceled").Observe(duration)
-	}
-
 	if err := r.Status().Update(ctx, task); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
-}
-
-func (r *AgentTaskReconciler) checkTimeout(task *executionv1alpha1.AgentTask) bool {
-	if task.Spec.TimeoutSeconds <= 0 {
-		return false
-	}
-	if task.Status.StartTime == nil {
-		return false
-	}
-	// Give a small buffer of 2 seconds
-	deadline := task.Status.StartTime.Add(time.Duration(task.Spec.TimeoutSeconds)*time.Second + 2*time.Second)
-	return time.Now().After(deadline)
-}
-
-func (r *AgentTaskReconciler) reconcileTimeout(ctx context.Context, task *executionv1alpha1.AgentTask) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	log.Info("AgentTask timed out", "name", task.Name)
-
-	// Reuse cancellation logic to clean up pod
-	if task.Status.PodRef.Name != "" {
-		pod := &corev1.Pod{}
-		err := r.Get(ctx, types.NamespacedName{Name: task.Status.PodRef.Name, Namespace: task.Status.PodRef.Namespace}, pod)
-		if err == nil {
-			if err := r.Delete(ctx, pod); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
+		return err
 	}
 
-	task.Status.Phase = executionv1alpha1.AgentTaskPhaseTimeout
-	now := metav1.Now()
-	task.Status.CompletionTime = &now
-	task.Status.Reason = string(executionv1alpha1.AgentTaskReasonTimeout)
-	task.Status.Message = "Task execution exceeded the timeout limit."
-	task.Status.Message = "Task execution exceeded the timeout limit."
-
-	// Metrics
-	tasksTotal.WithLabelValues("Timeout", string(executionv1alpha1.AgentTaskReasonTimeout)).Inc()
+	// Only count a transition after the API server accepts the status update.
+	if phase == executionv1alpha1.AgentTaskPhaseSucceeded {
+		reason = task.Status.PodRef.Kind + "Succeeded"
+	}
+	tasksTotal.WithLabelValues(string(phase), reason).Inc()
 	if task.Status.StartTime != nil {
-		duration := task.Status.CompletionTime.Time.Sub(task.Status.StartTime.Time).Seconds()
-		taskDuration.WithLabelValues("Timeout").Observe(duration)
+		taskDuration.WithLabelValues(string(phase)).Observe(now.Sub(task.Status.StartTime.Time).Seconds())
 	}
-
-	if err := r.Status().Update(ctx, task); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
 func (r *AgentTaskReconciler) resolveRuntimeProfile(ctx context.Context, profile string, backend string, namespace string) (string, error) {
-	// 1. Try ConfigMap
 	cm := &corev1.ConfigMap{}
-	// We look for the ConfigMap in the same namespace as the task (for now) or a specific system namespace.
-	// For MVP, let's look in the task's namespace to allow user overrides,
-	// OR (better) look in the operator's namespace... but we don't know it easily.
-	// Let's assume it's in the SAME namespace as the Task for simplicity of testing.
 	err := r.Get(ctx, types.NamespacedName{Name: "agenttask-runtime-profiles", Namespace: namespace}, cm)
 	if err == nil {
 		// ConfigMap exists
@@ -811,46 +641,27 @@ func (r *AgentTaskReconciler) resolveRuntimeProfile(ctx context.Context, profile
 		}
 	}
 
-	// 2. Fallback to Hardcoded Defaults
+	if err != nil && !errors.IsNotFound(err) {
+		return "", err
+	}
 	switch profile {
 	case "python3.11", "python3.10":
+		version := profile[len("python"):]
 		if backend == backendSandbox {
-			return "agent-sandbox-python:3.11", nil
+			return "agent-sandbox-python:" + version, nil
 		}
-		return "python:3.11-slim", nil
+		return "python:" + version + "-slim", nil
 	default:
-		return "", fmt.Errorf("unknown runtime profile: %s", profile)
+		return "", errors.NewBadRequest(fmt.Sprintf("unknown runtime profile: %s", profile))
 	}
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *AgentTaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.APIReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&executionv1alpha1.AgentTask{}).
 		Owns(&corev1.Pod{}).
 		Named("agenttask").
 		Complete(r)
-}
-
-func (r *AgentTaskReconciler) finalizeAgentTask(ctx context.Context, task *executionv1alpha1.AgentTask) error {
-	log := logf.FromContext(ctx)
-	log.Info("Finalizing AgentTask", "name", task.Name)
-
-	// Clean up Pod if it exists
-	if task.Status.PodRef.Name != "" {
-		pod := &corev1.Pod{}
-		err := r.Get(ctx, types.NamespacedName{Name: task.Status.PodRef.Name, Namespace: task.Status.PodRef.Namespace}, pod)
-		if err == nil {
-			if err := r.Delete(ctx, pod); err != nil {
-				if !errors.IsNotFound(err) {
-					log.Error(err, "Failed to delete pod during finalization")
-					return err
-				}
-			}
-		} else if !errors.IsNotFound(err) {
-			return err
-		}
-	}
-
-	return nil
 }

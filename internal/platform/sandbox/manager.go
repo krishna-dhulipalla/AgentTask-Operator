@@ -33,9 +33,12 @@ func (m *Manager) EnsureSandbox(ctx context.Context, task *executionv1alpha1.Age
 	sandbox.SetGroupVersionKind(SandboxGVK)
 	err := m.Client.Get(ctx, client.ObjectKey{Name: sandboxName, Namespace: task.Namespace}, sandbox)
 	if err == nil {
-		// Already exists
+		if !metav1.IsControlledBy(sandbox, task) {
+			return nil, fmt.Errorf("sandbox %s belongs to another owner", sandboxName)
+		}
 		return &corev1.ObjectReference{
 			Kind:      SandboxGVK.Kind,
+			UID:       sandbox.GetUID(),
 			Name:      sandbox.GetName(),
 			Namespace: sandbox.GetNamespace(),
 		}, nil
@@ -54,7 +57,7 @@ func (m *Manager) EnsureSandbox(ctx context.Context, task *executionv1alpha1.Age
 	// This mirrors the structure of the Mock CRD we created
 	sandbox.Object["spec"] = map[string]any{
 		"image":   image,
-		"command": []string{"python", "/workspace/entrypoint.py"},
+		"command": []any{"python", "/workspace/entrypoint.py"},
 		// We would map volumes/mounts here if the Sandbox API supports it
 		// For MVP mock, we just set image/command
 	}
@@ -70,6 +73,7 @@ func (m *Manager) EnsureSandbox(ctx context.Context, task *executionv1alpha1.Age
 
 	return &corev1.ObjectReference{
 		Kind:      SandboxGVK.Kind,
+		UID:       sandbox.GetUID(),
 		Name:      sandbox.GetName(),
 		Namespace: sandbox.GetNamespace(),
 	}, nil

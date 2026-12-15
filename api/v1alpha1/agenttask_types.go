@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -58,6 +60,26 @@ type AgentTaskSpec struct {
 	// If this field is set, the Task will be automatically deleted this many seconds after it finishes.
 	// +optional
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
+}
+
+// ValidateExecution checks inputs required by both admission and worker creation.
+func (spec AgentTaskSpec) ValidateExecution() error {
+	switch spec.Backend {
+	case "", "auto", "pod", "sandbox":
+	default:
+		return fmt.Errorf("unsupported backend %q", spec.Backend)
+	}
+	if spec.TTLSecondsAfterFinished != nil && *spec.TTLSecondsAfterFinished < 0 {
+		return fmt.Errorf("ttlSecondsAfterFinished must be non-negative")
+	}
+	ref := spec.Code.ConfigMapRef
+	if (spec.Code.Source == "") == (ref == nil) {
+		return fmt.Errorf("set exactly one of code.source and code.configMapRef")
+	}
+	if ref != nil && (ref.Name == "" || ref.Key == "") {
+		return fmt.Errorf("code.configMapRef requires a name and key")
+	}
+	return nil
 }
 
 // CodeSource defines where to find the code.
@@ -123,6 +145,16 @@ const (
 	AgentTaskPhaseTimeout   AgentTaskPhase = "Timeout"
 	AgentTaskPhaseCanceled  AgentTaskPhase = "Canceled"
 )
+
+// IsTerminal reports whether the execution outcome has already been recorded.
+func (phase AgentTaskPhase) IsTerminal() bool {
+	switch phase {
+	case AgentTaskPhaseSucceeded, AgentTaskPhaseFailed, AgentTaskPhaseTimeout, AgentTaskPhaseCanceled:
+		return true
+	default:
+		return false
+	}
+}
 
 // AgentTaskReason describes why a task is in a specific condition or phase.
 type AgentTaskReason string

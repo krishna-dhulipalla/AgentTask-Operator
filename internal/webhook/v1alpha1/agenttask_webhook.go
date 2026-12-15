@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -76,11 +77,7 @@ func (v *AgentTaskCustomValidator) ValidateCreate(ctx context.Context, obj *exec
 	const MaxActiveTasks = 5
 
 	for _, task := range taskList.Items {
-		// Count tasks that are NOT in a terminal state
-		if task.Status.Phase != executionv1alpha1.AgentTaskPhaseSucceeded &&
-			task.Status.Phase != executionv1alpha1.AgentTaskPhaseFailed &&
-			task.Status.Phase != executionv1alpha1.AgentTaskPhaseTimeout &&
-			task.Status.Phase != executionv1alpha1.AgentTaskPhaseCanceled {
+		if !task.Status.Phase.IsTerminal() {
 			activeCount++
 		}
 	}
@@ -96,6 +93,16 @@ func (v *AgentTaskCustomValidator) ValidateCreate(ctx context.Context, obj *exec
 func (v *AgentTaskCustomValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *executionv1alpha1.AgentTask) (admission.Warnings, error) {
 	agenttasklog.Info("Validation for AgentTask upon update", "name", newObj.GetName())
 
+	// Metadata-only writes must still allow finalizer removal on older tasks.
+	if reflect.DeepEqual(newObj.Spec, oldObj.Spec) {
+		return nil, nil
+	}
+	if newObj.Spec.Backend != oldObj.Spec.Backend {
+		return nil, fmt.Errorf("backend is immutable")
+	}
+	if !reflect.DeepEqual(newObj.Spec.Code.ConfigMapRef, oldObj.Spec.Code.ConfigMapRef) {
+		return nil, fmt.Errorf("code.configMapRef is immutable")
+	}
 	// Immutability Check
 	if newObj.Spec.RuntimeProfile != oldObj.Spec.RuntimeProfile {
 		return nil, fmt.Errorf("runtimeProfile is immutable")
@@ -127,9 +134,5 @@ func validateAgentTask(task *executionv1alpha1.AgentTask) error {
 		return fmt.Errorf("timeoutSeconds cannot exceed 3600 (1 hour)")
 	}
 
-	// 3. Resources (Simulate a cap)
-	// For example, max 4 CPU, 8Gi Memory.
-	// This would require parsing Quantity, skipping for MVP simplicity but structure is here.
-
-	return nil
+	return task.Spec.ValidateExecution()
 }

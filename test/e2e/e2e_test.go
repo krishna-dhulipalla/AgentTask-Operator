@@ -303,15 +303,37 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+		It("runs the sample and retains its result after worker cleanup", func() {
+			const sample = "config/samples/execution_v1alpha1_agenttask.yaml"
+			const resource = "agenttask/agenttask-sample"
+			_, err := utils.Run(exec.Command("kubectl", "create", "-n", namespace, "-f", sample))
+			Expect(err).NotTo(HaveOccurred())
+			// Run before the ordered suite removes the controller and CRD in AfterAll.
+			defer func() {
+				_, err := utils.Run(exec.Command("kubectl", "delete", "-n", namespace, resource,
+					"--ignore-not-found", "--timeout=60s"))
+				Expect(err).NotTo(HaveOccurred())
+			}()
+
+			Eventually(func(g Gomega) {
+				output, err := utils.Run(exec.Command("kubectl", "get", resource, "-n", namespace,
+					"-o", "jsonpath={.status.phase} {.status.reason} {.status.result.json}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(HavePrefix("Succeeded "))
+				g.Expect(output).To(ContainSubstring(`"message": "hello"`))
+			}).Should(Succeed())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "-n", namespace, "--for=delete",
+				"pod/agenttask-sample-pod", "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+
+			By("expiring the completed task through its TTL")
+			_, err = utils.Run(exec.Command("kubectl", "patch", "-n", namespace, resource,
+				"--type=merge", "-p", `{"spec":{"ttlSecondsAfterFinished":0}}`))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "-n", namespace, "--for=delete",
+				resource, "--timeout=60s"))
+			Expect(err).NotTo(HaveOccurred())
+		})
 	})
 })
 

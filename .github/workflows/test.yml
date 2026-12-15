@@ -21,3 +21,7 @@ jobs:
         run: |
           go mod tidy
           make test
+
+      - name: Check for stale generated API files
+        if: always()
+        run: git diff --exit-code -- config/crd/bases api/v1alpha1/zz_generated.deepcopy.go
