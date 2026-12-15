@@ -34,7 +34,7 @@ func (m *Manager) EnsureSandbox(ctx context.Context, task *executionv1alpha1.Age
 	err := m.Client.Get(ctx, client.ObjectKey{Name: sandboxName, Namespace: task.Namespace}, sandbox)
 	if err == nil {
 		if !metav1.IsControlledBy(sandbox, task) {
-			return nil, fmt.Errorf("Sandbox %s belongs to another owner", sandboxName)
+			return nil, fmt.Errorf("sandbox %s belongs to another owner", sandboxName)
 		}
 		return &corev1.ObjectReference{
 			Kind:      SandboxGVK.Kind,

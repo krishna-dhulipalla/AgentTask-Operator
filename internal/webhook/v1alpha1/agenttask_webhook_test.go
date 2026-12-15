@@ -19,52 +19,51 @@ package v1alpha1
 import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 
-	executionv1alpha1 "agenttask.io/operator/api/v1alpha1"
-	// TODO (user): Add any additional imports if needed
+	api "agenttask.io/operator/api/v1alpha1"
 )
 
-var _ = Describe("AgentTask Webhook", func() {
-	var (
-		obj       *executionv1alpha1.AgentTask
-		oldObj    *executionv1alpha1.AgentTask
-		validator AgentTaskCustomValidator
-	)
+var _ = Describe("AgentTask admission", func() {
+	var task *api.AgentTask
 
 	BeforeEach(func() {
-		obj = &executionv1alpha1.AgentTask{}
-		oldObj = &executionv1alpha1.AgentTask{}
-		validator = AgentTaskCustomValidator{}
-		Expect(validator).NotTo(BeNil(), "Expected validator to be initialized")
-		Expect(oldObj).NotTo(BeNil(), "Expected oldObj to be initialized")
-		Expect(obj).NotTo(BeNil(), "Expected obj to be initialized")
+		task = &api.AgentTask{Spec: api.AgentTaskSpec{
+			RuntimeProfile: "python3.11",
+			TimeoutSeconds: 60,
+			Code:           api.CodeSource{Source: "print(42)"},
+		}}
 	})
 
-	AfterEach(func() {
-		// TODO (user): Add any teardown logic common to all tests
+	It("accepts zero TTL and rejects negative TTL or unknown backends", func() {
+		ttl := int32(0)
+		task.Spec.TTLSecondsAfterFinished = &ttl
+		Expect(validateAgentTask(task)).To(Succeed())
+		ttl = -1
+		Expect(validateAgentTask(task)).To(MatchError(ContainSubstring("ttlSecondsAfterFinished")))
+		task.Spec.TTLSecondsAfterFinished = nil
+		task.Spec.Backend = "unknown"
+		Expect(validateAgentTask(task)).To(MatchError(ContainSubstring("backend")))
 	})
 
-	Context("When creating or updating AgentTask under Validating Webhook", func() {
-		// TODO (user): Add logic for validating webhooks
-		// Example:
-		// It("Should deny creation if a required field is missing", func() {
-		//     By("simulating an invalid creation scenario")
-		//     obj.SomeRequiredField = ""
-		//     Expect(validator.ValidateCreate(ctx, obj)).Error().To(HaveOccurred())
-		// })
-		//
-		// It("Should admit creation if all required fields are present", func() {
-		//     By("simulating an invalid creation scenario")
-		//     obj.SomeRequiredField = "valid_value"
-		//     Expect(validator.ValidateCreate(ctx, obj)).To(BeNil())
-		// })
-		//
-		// It("Should validate updates correctly", func() {
-		//     By("simulating a valid update scenario")
-		//     oldObj.SomeRequiredField = "updated_value"
-		//     obj.SomeRequiredField = "updated_value"
-		//     Expect(validator.ValidateUpdate(ctx, oldObj, obj)).To(BeNil())
-		// })
-	})
+	It("requires exactly one complete source and keeps the selected key immutable", func() {
+		task.Spec.Code.Source = ""
+		Expect(validateAgentTask(task)).To(HaveOccurred())
+		ref := &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "scripts"}}
+		task.Spec.Code.ConfigMapRef = ref
+		Expect(validateAgentTask(task)).To(HaveOccurred())
+		ref.Key = "run.py"
+		Expect(validateAgentTask(task)).To(Succeed())
 
+		old := task.DeepCopy()
+		validator := &AgentTaskCustomValidator{}
+		task.Spec.Canceled = true
+		_, err := validator.ValidateUpdate(ctx, old, task)
+		Expect(err).NotTo(HaveOccurred())
+		ref.Key = "other.py"
+		_, err = validator.ValidateUpdate(ctx, old, task)
+		Expect(err).To(MatchError(ContainSubstring("immutable")))
+		task.Spec.Code.Source = "print(1)"
+		Expect(validateAgentTask(task)).To(HaveOccurred())
+	})
 })

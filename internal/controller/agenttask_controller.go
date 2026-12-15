@@ -339,7 +339,7 @@ func (r *AgentTaskReconciler) ensureNetworkPolicy(ctx context.Context, task *exe
 		return err
 	}
 	if !metav1.IsControlledBy(np, task) {
-		return fmt.Errorf("NetworkPolicy %s belongs to another owner", npName)
+		return fmt.Errorf("network policy %s belongs to another owner", npName)
 	}
 	return nil
 }
@@ -460,7 +460,7 @@ func (r *AgentTaskReconciler) ensurePod(ctx context.Context, task *executionv1al
 	}
 
 	if !metav1.IsControlledBy(pod, task) {
-		return fmt.Errorf("Pod %s belongs to another owner", podName)
+		return fmt.Errorf("pod %s belongs to another owner", podName)
 	}
 	task.Status.PodRef = corev1.ObjectReference{
 		UID:       pod.UID,
