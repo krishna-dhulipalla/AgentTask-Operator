@@ -1,0 +1,91 @@
+name: Distribution
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [helm, yaml]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install release tools
+        run: |
+          curl -fsSL --retry 3 https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz -o helm.tgz
+          echo 'a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496  helm.tgz' | sha256sum -c -
+          tar -xzf helm.tgz linux-amd64/helm
+          sudo install linux-amd64/helm /usr/local/bin/helm
+          go install sigs.k8s.io/kind@v0.30.0
+      - name: Render installer and chart
+        run: |
+          make distribution
+          git diff --exit-code -- dist/install.yaml
+      - name: Run the release example in a disposable cluster
+        run: |
+          docker build --tag "ghcr.io/krishna-dhulipalla/agenttask-operator:v$(cat VERSION)" .
+          bash hack/check-install.sh ${{ matrix.format }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: matrix.format == 'helm'
+        with:
+          name: package-chart
+          path: dist/*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        os: [linux, darwin, windows]
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: bash hack/build-cli.sh ${{ matrix.os }} ${{ matrix.arch }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ matrix.os }}-${{ matrix.arch }}
+          path: out/agentctl-*
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [install, cli]
+    if: github.repository == 'krishna-dhulipalla/AgentTask-Operator' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    concurrency: agenttask-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: out
+      - name: Push controller and create versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash hack/publish.sh
