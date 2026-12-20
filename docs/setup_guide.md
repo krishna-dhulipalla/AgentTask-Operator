@@ -1,105 +1,28 @@
-# AgentTask Operator - Development & Setup Guide
+# Local development
 
-This guide documents how to set up the development environment, run the operator, and use the CLI, based on the verified working setup.
+Use Go 1.25.3 or newer, Make, Docker with BuildKit, kubectl and Kind. Helm 3 is needed to package and test the release. For a prebuilt installation follow the [quickstart](../README.md).
 
-## Prerequisites
+## Test the source
 
-- **Go** (v1.23+)
-- **Docker** (Desktop or Engine)
-- **Kind** (Kubernetes in Docker)
-- **Kubectl**
-- **Make**
-
-## 1. Cluster Setup
-
-Create a local Kubernetes cluster using Kind.
-
-```bash
-kind create cluster --name agenttask --image kindest/node:v1.32.2
+```sh
+go mod download
+make lint
+make test
+make test-e2e
 ```
 
-Verify connectivity:
+The unit and integration suites use local envtest binaries. The end-to-end suite creates and deletes a Kind cluster named `agenttask-operator-test-e2e`. Ensure that name is unused.
 
-```bash
-kubectl cluster-info --context kind-agenttask
-kubectl get nodes
+## Build and test the packages
+
+```sh
+make distribution
+bash hack/build-cli.sh linux amd64
+docker build -t "ghcr.io/krishna-dhulipalla/agenttask-operator:v$(cat VERSION)" .
+bash hack/check-install.sh yaml
+bash hack/check-install.sh helm
 ```
 
-## 2. Install CRDs
+The installer and chart appear under `dist/`. The CLI binary appears under `out/`. Each install test uses a new Kind cluster, a temporary kubeconfig and the local image. It provisions cert-manager, runs the example, checks the JSON result, uninstalls the controller and deletes the cluster.
 
-Install the Custom Resource Definitions (CRDs) into the cluster.
-
-```bash
-make install
-```
-
-This generates the CRDs from the Go code and applies them to the cluster.
-
-## 3. Run the Controller
-
-You can run the controller locally (outside the cluster) for rapid development.
-
-```bash
-make run
-```
-
-_Keep this terminal open._ The controller logs will appear here.
-
-## 4. Build and Use `agentctl`
-
-In a new terminal, build the CLI tool.
-
-### Build
-
-```bash
-go mod tidy
-go build -o agentctl cmd/agentctl/main.go
-```
-
-### Usage
-
-**Run a Task**:
-Create a python file (e.g., `hello.py`):
-
-```python
-import time
-print("Hello from AgentTask!")
-time.sleep(5)
-print("Task Complete.")
-```
-
-Submit it:
-
-```bash
-./agentctl run hello.py
-```
-
-**List Tasks**:
-
-```bash
-./agentctl list
-```
-
-_Expected Output:_
-
-```text
-NAME          PHASE       AGE   POD
-hello-xxxxx   Running     5s    hello-xxxxx-pod
-```
-
-**Get Logs**:
-
-```bash
-./agentctl logs <task-name>
-```
-
-**Delete Task**:
-
-```bash
-./agentctl delete <task-name>
-```
-
-## Troubleshooting
-
-- **CreateContainerConfigError**: Usually means a SecurityContext issue. Ensure the controller is running the latest version which sets `RunAsUser: 1000`.
-- **ImagePullBackOff**: Ensure `python:3.11-slim` can be pulled (check internet connection).
+For interactive development create a separate Kind cluster with a unique name. Install cert-manager as described in the quickstart. Build a development image with `make docker-build IMG=agenttask:dev`, load it with `kind load docker-image agenttask:dev --name YOUR_CLUSTER` and run `make deploy IMG=agenttask:dev` with that cluster selected. This last command updates the local Kustomize image setting. Keep that development override out of your PR.
