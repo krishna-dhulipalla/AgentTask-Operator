@@ -1,147 +1,93 @@
-# AgentTask: Production K8s Sandbox for AI Agents
+# AgentTask Operator
 
-**Production-Grade AI Agent Execution on Kubernetes**
+Run short, trusted Python jobs on your Kubernetes cluster. Submit an `AgentTask` with a script, timeout and resource limits. The controller creates a worker Pod, records its outcome and small JSON result, then cleans up the worker. Your code stays on infrastructure you operate.
 
-![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
-![Status](https://img.shields.io/badge/status-beta-orange.svg)
+[Release downloads](https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/tag/v0.1.0) · [How it works](docs/architecture.md) · [Security model](SECURITY.md) · [Development](docs/setup_guide.md)
 
-The **AgentTask Operator** provides a robust, secure, and K8s-native abstraction for running ephemeral AI agents and code snippets. It bridges the gap between raw Pods and high-level agent frameworks, offering built-in lifecycle management, result capture, and security hardening.
+**v0.1.0 is for trusted workloads.** The Pod backend shares the node kernel. Keep unreviewed AI output and arbitrary public submissions out of this cluster. The optional Sandbox integration is a mock. This project does not supply a hosted execution service.
 
-## 🚀 Key Features
+## Install
 
-- **Secure Isolation**:
-  - **Rootless Execution**: Tasks run as UID 1000 by default.
-  - **Network Sandbox**: Default-deny NetworkPolicies block unauthorized traffic.
-  - **Runtime Profiles**: Whitelist specific images and capabilities (e.g., `python3.11`, `node18`).
-- **Lifecycle Management**:
-  - **TTL Cleanup**: Automatically delete finished tasks after a configurable duration (`ttlSecondsAfterFinished`).
-  - **Finalizers**: Ensure external resources (Pods, Sandboxes) are strictly cleaned up before API objects are removed.
-  - **Timeouts & Cancellation**: strictly enforce execution limits.
-- **Observability**:
-  - **Standardized Failures**: Explicit reasons for failure (`ImagePullFailed`, `Timeout`, `PodFailed`) in the status.
-  - **Prometheus Metrics**: Built-in metrics for task counts and duration (`agenttask_total_tasks`, `agenttask_duration_seconds`).
-  - **Structured Results**: Automatically captures `result.json` from the task execution.
-- **Developer Experience**:
-  - **`agentctl` CLI**: A specialized tool to run, inspect, and debug agents without writing YAML.
+Use a test cluster first. You need cluster administrator access to install the CRD, cluster roles and admission webhook. Install once per cluster, using **one** of the methods below. The Linux controller image supports amd64 and arm64. A network plugin that enforces NetworkPolicy is required for traffic restrictions.
 
-## 🏗️ Architecture
+Both methods require a working [cert-manager](https://cert-manager.io/docs/installation/). Skip this step if your cluster already runs it. These commands match the disposable cluster test.
 
-```mermaid
-graph TD
-    User["User / CLI"] -->|Creates| CR["AgentTask CR"]
-    Controller["AgentTask Controller"] -->|Watches| CR
-    Controller -->|Creates| CM["ConfigMap (Code)"]
-    Controller -->|Creates| Pod["Worker Pod"]
-    Controller -->|Enforces| NP["NetworkPolicy"]
-
-    subgraph "Execution Environment"
-        Pod -->|Mounts| CM
-        Pod -->|Runs| Container["Task Container"]
-        Container -->|Writes| Result["result.json"]
-    end
-
-    Controller -- Collects --> Status["Task Status"]
-    Status -- Exposes --> Result
+```sh
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.19.2/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=150s
 ```
 
-## 📦 Installation
+### Option A · kubectl
 
-### Prerequisites
-
-- Kubernetes v1.25+
-- `kubectl` configured
-- `cert-manager` (for Webhook validation)
-
-### Deploy
-
-```bash
-# 1. Install cert-manager
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.16.0/cert-manager.yaml
-
-# 2. Deploy Operator
-make deploy IMG=ghcr.io/agenttask/controller:latest
+```sh
+kubectl apply -f https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/download/v0.1.0/install.yaml
 ```
 
-## 🛠️ Usage (CLI)
+### Option B · Helm 3
 
-The `agentctl` CLI is the recommended way to interact with the operator.
-
-### 1. Build CLI
-
-```bash
-cd cmd/agentctl
-go build -o ../../agentctl main.go
-cd ../..
+```sh
+helm install agenttask https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/download/v0.1.0/agenttask-0.1.0.tgz \
+  --namespace agenttask-operator-system --create-namespace --wait --timeout 3m
 ```
 
-### 2. Run an Agent
+You can override `image.repository`, `image.tag` and `replicaCount` with Helm. The default image is `ghcr.io/krishna-dhulipalla/agenttask-operator:v0.1.0`.
 
-Create a script `agent.py`:
+## Run your first task
+
+Wait for the controller and webhook. If you chose a different Helm namespace, substitute it below.
+
+```sh
+kubectl -n agenttask-operator-system rollout status deployment/agenttask-operator-controller-manager --timeout=180s
+kubectl -n agenttask-operator-system wait --for=condition=Ready certificate/agenttask-operator-serving-cert --timeout=120s
+kubectl wait --for='jsonpath={.webhooks[0].clientConfig.caBundle}' \
+  validatingwebhookconfiguration/agenttask-operator-validating-webhook-configuration --timeout=90s
+```
+
+Submit the [example](config/samples/execution_v1alpha1_agenttask.yaml) in a dedicated namespace. It uses Python 3.11, a 60-second deadline, a quarter of a CPU and 128 MiB of memory at most.
+
+```sh
+kubectl create namespace tasks
+kubectl -n tasks create -f https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/download/v0.1.0/example.yaml
+kubectl -n tasks wait --for=jsonpath='{.status.phase}'=Succeeded agenttask/agenttask-sample --timeout=120s
+kubectl -n tasks get agenttask agenttask-sample -o jsonpath='{.status.result.json}{"\\n"}'
+```
+
+Expected output is `{"message": "hello"}`. The sample keeps the task record for 10 minutes. If it fails, inspect `kubectl -n tasks get agenttask agenttask-sample -o yaml` for the phase, reason and message.
+
+## Optional CLI
+
+Download `agentctl` for Linux, macOS (darwin) or Windows on amd64 or arm64. The CLI uses your Kubernetes context. On Linux amd64, run the following in an empty download directory.
+
+```sh
+base=https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/download/v0.1.0
+curl -fLO "$base/agentctl-linux-amd64"
+curl -fLO "$base/SHA256SUMS"
+grep '  agentctl-linux-amd64$' SHA256SUMS | sha256sum -c - && chmod +x agentctl-linux-amd64
+./agentctl-linux-amd64 --version
+./agentctl-linux-amd64 list -n tasks
+./agentctl-linux-amd64 describe agenttask-sample -n tasks
+```
+
+For your own script, write a small result to `/workspace/artifacts/result.json`. Printing only writes to Pod logs, which can disappear as soon as the worker finishes.
 
 ```python
+# hello.py
 import json
-print("Generating insight...")
-print("INSIGHT: {'value': 42}") # Standard output log
-# Write structured result
-with open("/workspace/artifacts/result.json", "w") as f:
-    json.dump({"status": "success", "insight": 42}, f)
+with open("/workspace/artifacts/result.json", "w") as result:
+    json.dump({"sum": sum(range(100))}, result)
 ```
 
-Run it:
-
-```bash
-./agentctl run agent.py --profile python3.11 --timeout 60
+```sh
+./agentctl-linux-amd64 run hello.py -n tasks --profile python3.11 --backend pod --timeout 60
 ```
 
-### 3. Inspect Execution
+Use the returned task name with `get`, `describe`, `logs` or `delete`. The CLI omits resource limits and automatic task deletion. Set a namespace LimitRange and ResourceQuota, or submit YAML with explicit resource limits and `ttlSecondsAfterFinished`. Delete CLI task records when you finish.
 
-```bash
-# List tasks with standardized reasons
-./agentctl list
-# Output:
-# NAME                 PHASE       REASON      AGE   POD
-# agent-sample-x8dj2   Succeeded               12s   agent-sample-x8dj2-pod
-# agent-fail-9k2ls     Failed      Timeout     5m    agent-fail-9k2ls-pod
+## Upgrading and uninstalling
 
-# Get detailed info & results
-./agentctl describe agent-sample-x8dj2
-```
+Keep the controller running while deleting tasks so it can process finalizers. Back up results first. Check `kubectl get agenttasks -A` and remove only the tasks you intend to delete.
 
-## 📝 Usage (YAML)
+- **Helm** — Apply the new release's `agenttasks-crd.yaml` before upgrading the chart. To uninstall, run `helm uninstall agenttask -n agenttask-operator-system`. Helm retains the CRD.
+- **YAML** — Apply the next version's installer to upgrade. For a full teardown on a disposable cluster, delete the same installer with `kubectl delete -f`. This removes the CRD, all remaining task records cluster-wide and the operator namespace with its contents. Check for shared resources first.
 
-For GitOps workflows, use the CRD directly:
-
-```yaml
-apiVersion: execution.agenttask.io/v1alpha1
-kind: AgentTask
-metadata:
-  name: periodic-agent
-spec:
-  runtimeProfile: "python3.11"
-  timeoutSeconds: 300
-  ttlSecondsAfterFinished: 600 # Delete 10m after finish
-  code:
-    source: |
-      import os
-      print(f"Running secure task in K8s!")
-  resources:
-    limits:
-      cpu: "1"
-      memory: "512Mi"
-```
-
-## 🔍 Troubleshooting
-
-| Issue             | Cause                                                                    | Fix                                                           |
-| :---------------- | :----------------------------------------------------------------------- | :------------------------------------------------------------ |
-| `ImagePullFailed` | The RuntimeProfile maps to an invalid image or registry auth is missing. | Check controller logs and `runtimeProfile` config.            |
-| `Timeout`         | Task took longer than `timeoutSeconds`.                                  | Optimize code or increase timeout in Spec.                    |
-| `Webhook Denied`  | The request violated security policies (e.g. invalid profile).           | Check `kubectl describe` events or admission controller logs. |
-
-## 🤝 Contributing
-
-See [Development Guide](docs/setup_guide.md) for local setup instructions.
-
-## 📄 License
-
-Apache 2.0
+Leave shared cert-manager installations in place. See [CONTRIBUTING.md](CONTRIBUTING.md) for release checks and [LICENSE](LICENSE) for Apache 2.0 terms.

@@ -1,56 +1,9 @@
-# AgentTask Operator Architecture
+# AgentTask lifecycle
 
-## System Components
+1. The CLI or kubectl creates a namespaced `execution.agenttask.io/v1alpha1` AgentTask. Admission checks the runtime, deadline, code source and active task count. Supported profiles are `python3.10` and `python3.11`.
+2. The controller records a start time and creates a ConfigMap for inline source or uses the selected key of an existing ConfigMap. For the Pod backend it creates a deny-ingress and deny-egress NetworkPolicy and a non-root Pod. NetworkPolicy enforcement depends on the cluster.
+3. The worker executes `/workspace/entrypoint.py`. The task may write a JSON document to `/workspace/artifacts/result.json`. The controller copies the container termination message to `status.result.json` on success. Keep the result below 4 KiB to avoid truncation. Standard output is available through Pod logs while the Pod exists.
+4. The controller records a terminal outcome before cleaning up its worker. Outcomes are `Succeeded`, `Failed`, `Canceled` or `Timeout`. Cancellation is requested by setting `spec.canceled` to true. A finalizer handles worker cleanup on task deletion.
+5. An optional `ttlSecondsAfterFinished` controls task record retention. Zero schedules immediate deletion, and omission keeps the record until manually deleted.
 
-```mermaid
-graph TD
-    User[User / Client] -->|kubectl apply AgentTask| API[Kubernetes API Server]
-    Controller[AgentTask Controller] -->|Watch AgentTask| API
-
-    subgraph Cluster
-        API
-        Controller
-
-        subgraph "Execution Plane"
-            Pod[Hardened Pod (Default)]
-            Sandbox[Agent Sandbox (Optional)]
-        end
-
-        Controller -->|Create/Manage| Pod
-        Controller -->|Create/Manage| Sandbox
-
-        Pod -->|Write Result| Volume[Scratch Volume]
-        Sandbox -->|Write Result| Volume
-    end
-```
-
-## Data Flow
-
-1.  **Submission**: User submits `AgentTask` CR via `kubectl` or `agentctl`.
-2.  **Reconciliation**:
-    - Controller detects new `Pending` task.
-    - Validates request (policies, quotas).
-    - Selects backend (Pod or Sandbox).
-    - Creates the execution resource (e.g., a Pod with `securityContext` and `NetworkPolicy`).
-3.  **Execution**:
-    - Pod starts. Container entrypoint runs the user provided code.
-    - Code writes output to `stdout` (logs) and artifacts to `/sandbox/output`.
-    - Sidecar or wrapper script saves exit code and structured result (`result.json`).
-4.  **Completion**:
-    - Controller sees Pod completion.
-    - Controller reads termination message or logs to determine success/failure.
-    - Controller updates `AgentTask.Status`.
-    - (Future) Artifacts are offloaded to object storage if configured.
-5.  **Cleanup**:
-    - TTL timer starts.
-    - Resource is deleted after TTL.
-
-## CRD State Machine
-
-- **Pending**: Accepted by API, satisfying validation.
-- **Scheduled**: Backend resource created (Pod/Sandbox).
-- **Running**: Pod is executing (image pulled, container started).
-- **Succeeded**: Code exited 0.
-- **Failed**: Code exited non-zero, OOM, or internal error.
-- **Timeout**: Wall-clock limit exceeded.
-- **Canceled**: User requested cancellation.
+Use `backend: pod` for the supported path. Automatic selection considers the optional Sandbox CRD if installed. The experimental Sandbox adapter only submits a resource and reads its phase. The repository's mock CRD does not run Python and is excluded from both release installers.

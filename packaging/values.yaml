@@ -1,0 +1,5 @@
+# For a mirror, use a registry path without a tag. Defaults to the chart's appVersion.
+image:
+  repository: ghcr.io/krishna-dhulipalla/agenttask-operator
+  tag: ""
+replicaCount: 1

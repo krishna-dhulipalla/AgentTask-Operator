@@ -48,7 +48,11 @@ var logsCmd = &cobra.Command{
 		}
 
 		if task.Status.PodRef.Name == "" {
-			return fmt.Errorf("task %s has no pod assigned yet (Phase: %s)", name, task.Status.Phase)
+			return fmt.Errorf("task %s has no pod assigned yet (Phase: %s)", name, displayPhase(task))
+		}
+
+		if kind := task.Status.PodRef.Kind; kind != "" && kind != "Pod" {
+			return fmt.Errorf("logs require the Pod backend, got %s", kind)
 		}
 
 		// 2. Create CoreV1 Client for logs
@@ -62,7 +66,7 @@ var logsCmd = &cobra.Command{
 		}
 
 		// 3. Stream Logs
-		req := clientset.CoreV1().Pods(task.Status.PodRef.Namespace).GetLogs(task.Status.PodRef.Name, &corev1.PodLogOptions{
+		req := clientset.CoreV1().Pods(task.Namespace).GetLogs(task.Status.PodRef.Name, &corev1.PodLogOptions{
 			Container: "task",
 			Follow:    false, // TODO: Add -f flag support
 		})

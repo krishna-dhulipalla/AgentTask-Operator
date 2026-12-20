@@ -30,6 +30,7 @@ import (
 )
 
 var (
+	version       = "dev"
 	scheme        = runtime.NewScheme()
 	k8sClient     client.Client
 	rootNamespace string
@@ -64,6 +65,7 @@ You can run, list, get details, and fetch logs for your tasks directly from the 
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
+	rootCmd.Version = version
 	err := rootCmd.Execute()
 	if err != nil {
 		os.Exit(1)

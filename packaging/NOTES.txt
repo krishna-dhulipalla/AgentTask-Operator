@@ -1,0 +1,7 @@
+Check the controller and the admission certificate before creating a task.
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/agenttask-operator-controller-manager
+  kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready certificate/agenttask-operator-serving-cert --timeout=120s
+
+Only submit trusted Python in a dedicated namespace. See the sample at
+https://github.com/krishna-dhulipalla/AgentTask-Operator/releases/download/{{ .Chart.AppVersion }}/example.yaml
