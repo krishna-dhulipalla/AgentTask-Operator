@@ -28,3 +28,8 @@ go.work
 
 # Kubeconfig might contain secrets
 *.kubeconfig
+
+# Built CLI and release output
+/agentctl
+/dist/*.tgz
+/out/

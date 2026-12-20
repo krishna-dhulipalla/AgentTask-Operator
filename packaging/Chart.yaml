@@ -1,0 +1,9 @@
+apiVersion: v2
+name: agenttask
+description: Run short Python tasks on your own Kubernetes cluster
+type: application
+version: 0.1.0
+appVersion: v0.1.0
+home: https://github.com/krishna-dhulipalla/AgentTask-Operator
+sources:
+  - https://github.com/krishna-dhulipalla/AgentTask-Operator

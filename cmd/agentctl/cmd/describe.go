@@ -19,7 +19,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 	"text/tabwriter"
 	"time"
 
@@ -43,7 +42,7 @@ var describeCmd = &cobra.Command{
 			return err
 		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 1, '\t', 0)
+		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 8, 1, '\t', 0)
 
 		_, _ = fmt.Fprintf(w, "Name:\t%s\n", task.Name)
 		_, _ = fmt.Fprintf(w, "Namespace:\t%s\n", task.Namespace)
@@ -51,6 +50,7 @@ var describeCmd = &cobra.Command{
 		_, _ = fmt.Fprintf(w, "Annotations:\t%v\n", task.Annotations)
 
 		_, _ = fmt.Fprintln(w, "\nStatus:")
+		_, _ = fmt.Fprintf(w, "  Phase:\t%s\n", displayPhase(task))
 		if task.Status.Reason != "" {
 			_, _ = fmt.Fprintf(w, "  Reason:\t%s\n", task.Status.Reason)
 		}
@@ -73,7 +73,9 @@ var describeCmd = &cobra.Command{
 		if task.Status.PodRef.Name != "" {
 			_, _ = fmt.Fprintf(w, "  Pod Name:\t%s\n", task.Status.PodRef.Name)
 		}
-		_, _ = fmt.Fprintf(w, "  Exit Code:\t%d\n", task.Status.ExitCode)
+		if task.Status.Phase == executionv1alpha1.AgentTaskPhaseSucceeded || task.Status.ExitCode != 0 {
+			_, _ = fmt.Fprintf(w, "  Exit Code:\t%d\n", task.Status.ExitCode)
+		}
 
 		if task.Status.Result != nil {
 			_, _ = fmt.Fprintln(w, "\nResult:")

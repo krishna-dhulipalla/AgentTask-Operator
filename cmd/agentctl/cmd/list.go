@@ -19,7 +19,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 	"text/tabwriter"
 	"time"
 
@@ -41,7 +40,7 @@ var listCmd = &cobra.Command{
 			return err
 		}
 
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 3, ' ', 0)
 		_, _ = fmt.Fprintln(w, "NAME\tPHASE\tREASON\tAGE\tPOD")
 
 		for _, task := range taskList.Items {
@@ -49,14 +48,21 @@ var listCmd = &cobra.Command{
 			if !task.CreationTimestamp.Time.IsZero() {
 				age = duration.HumanDuration(time.Since(task.CreationTimestamp.Time))
 			}
-			Phase := string(task.Status.Phase)
-			if Phase == "" {
-				Phase = "Pending"
+			podName := "-"
+			if ref := task.Status.PodRef; ref.Name != "" {
+				podName = ref.Name
 			}
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", task.Name, Phase, task.Status.Reason, age, task.Status.PodRef.Name)
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", task.Name, displayPhase(&task), task.Status.Reason, age, podName)
 		}
 		return w.Flush()
 	},
+}
+
+func displayPhase(task *executionv1alpha1.AgentTask) executionv1alpha1.AgentTaskPhase {
+	if task.Status.Phase == "" {
+		return executionv1alpha1.AgentTaskPhasePending
+	}
+	return task.Status.Phase
 }
 
 func init() {
